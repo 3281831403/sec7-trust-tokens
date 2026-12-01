@@ -26,13 +26,15 @@ def _norm_origin(value):
     scheme = scheme.lower()
     if not sep or scheme != "https" or not rest:
         raise ValueError("invalid issuer")
-    if "?" in rest or "#" in rest:
+    if "\\" in rest:
         raise ValueError("invalid issuer")
-    authority = rest.split("/", 1)[0]
-    if "@" in authority:
+    authority = rest
+    for stop in ("/", "?", "#"):
+        authority = authority.split(stop, 1)[0]
+    if "@" in authority or authority.startswith("["):
         raise ValueError("invalid issuer")
     host, colon, port = authority.partition(":")
-    host = host.strip(".").lower()
+    host = host.rstrip(".").lower()
     labels = host.split(".")
     if not host or any(not label or len(label) > 63 for label in labels):
         raise ValueError("invalid issuer")
@@ -43,6 +45,8 @@ def _norm_origin(value):
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid issuer")
+    if number == 443:
+        return "https://" + host
     return "https://" + host + ":" + str(number)
 
 
@@ -64,6 +68,9 @@ def parse_issuer(raw):
             raise ValueError("invalid issuer")
         if name not in ISSUER_PARAMS:
             warnings.append("unknown:" + name)
+            continue
+        if name in seen:
+            warnings.append("duplicate:" + name)
             continue
         seen[name] = value.strip()
     key_id = seen.get("key", "").lower()
@@ -113,8 +120,8 @@ def parse_challenge(raw):
     for name in CHALLENGE_FIELDS:
         if name not in fields:
             raise ValueError("invalid challenge")
-    nonce = fields["nonce"]
-    if len(nonce) != 32 or any(ch not in _HEX for ch in nonce.lower()):
+    nonce = fields["nonce"].lower()
+    if len(nonce) != 32 or any(ch not in _HEX for ch in nonce):
         raise ValueError("invalid challenge")
     expires = fields["exp"]
     if not (expires.isascii() and expires.isdigit()):
@@ -156,7 +163,7 @@ def verify_challenge(challenge, key, now):
     if not isinstance(now, int) or isinstance(now, bool):
         raise ValueError("invalid time")
     codes = []
-    if now >= int(challenge.get("expires_at", 0)):
+    if now > int(challenge.get("expires_at", 0)):
         codes.append("expired")
     expected = ""
     if isinstance(key, str) and key:
@@ -164,7 +171,8 @@ def verify_challenge(challenge, key, now):
     provided = str(challenge.get("signature", "")).lower()
     if not expected or not hmac.compare_digest(expected, provided):
         codes.append("signature-invalid")
-    return {"ok": "signature-invalid" not in codes, "codes": sorted(set(codes))}
+    codes = sorted(set(codes))
+    return {"ok": not codes, "codes": codes}
 
 
 def _copy(state):
@@ -193,16 +201,20 @@ def issue(state, issuer, challenge, key, count, now):
         raise ValueError("invalid issuer")
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ValueError("invalid count")
-    nonce = str(challenge["nonce"]).strip().lower()
-    if nonce in state["nonces"]:
-        return {"state": _copy(state), "codes": ["replay"], "tokens": ()}
+    if not isinstance(challenge, dict):
+        raise ValueError("invalid challenge")
+    nonce = str(challenge.get("nonce", "")).strip().lower()
+    if not nonce or "expires_at" not in challenge:
+        raise ValueError("invalid challenge")
     verdict = verify_challenge(challenge, key, now)
     if not verdict["ok"]:
         return {"state": _copy(state), "codes": verdict["codes"], "tokens": ()}
+    if nonce in state["nonces"]:
+        return {"state": _copy(state), "codes": ["replay"], "tokens": ()}
     if not str(issuer.get("key_id", "")):
         return {"state": _copy(state), "codes": ["issuer-untrusted"], "tokens": ()}
     used = state["budget"].get(issuer["origin"], 0)
-    if count > issuer["batch"] - used + 1:
+    if count > issuer["batch"] - used:
         return {"state": _copy(state), "codes": ["batch-exhausted"], "tokens": ()}
     new = _copy(state)
     ids = []
@@ -231,9 +243,7 @@ def hold(state, token_id, now):
     if token["status"] == "spent":
         return {"state": _copy(state), "codes": ["token-spent"]}
     if token["status"] == "expired" or now > token["expires_at"]:
-        new = _copy(state)
-        new["tokens"][token_id]["status"] = "expired"
-        return {"state": new, "codes": ["token-expired"]}
+        return {"state": _copy(state), "codes": ["token-expired"]}
     if token["status"] == "held":
         return {"state": _copy(state), "codes": []}
     new = _copy(state)
@@ -252,9 +262,9 @@ def redeem(state, token_id, now):
     if token["status"] == "spent":
         return {"state": _copy(state), "codes": ["token-spent"]}
     if token["status"] == "expired" or now > token["expires_at"]:
-        new = _copy(state)
-        new["tokens"][token_id]["status"] = "expired"
-        return {"state": new, "codes": ["token-expired"]}
+        return {"state": _copy(state), "codes": ["token-expired"]}
+    if token["status"] != "held":
+        return {"state": _copy(state), "codes": ["hold-required"]}
     new = _copy(state)
     new["tokens"][token_id]["status"] = "spent"
     return {"state": new, "codes": []}
@@ -269,7 +279,7 @@ def advance(state, now):
     expired = []
     for token_id in sorted(new["tokens"]):
         token = new["tokens"][token_id]
-        if token["status"] == "issued" and now > token["expires_at"]:
+        if token["status"] in ("issued", "held") and now > token["expires_at"]:
             token["status"] = "expired"
             expired.append(token_id)
     return {"state": new, "expired": tuple(expired)}
@@ -281,7 +291,7 @@ def summary(state):
     by_status = {name: 0 for name in STATUSES}
     by_issuer = {}
     for token in state["tokens"].values():
-        status = "issued" if token["status"] == "held" else token["status"]
+        status = token["status"]
         if status in by_status:
             by_status[status] += 1
         issuer = token["issuer"]
